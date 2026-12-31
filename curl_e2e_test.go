@@ -303,7 +303,7 @@ func TestApplyCurlAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	opt := &Options{}
-	applyCurlAliases(opt)
+	applyCurlAliases(opt, fs.Changed)
 	if opt.Proxy != "http://127.0.0.1:8080" || opt.MaxSpeed != "2M" || opt.Dir != "/tmp/dl" ||
 		opt.MaxJobs != 3 || opt.UserAgent != "AgentX" || opt.Retries != 7 {
 		t.Fatalf("别名并入错误: %+v", opt)

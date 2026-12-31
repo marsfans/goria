@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -268,7 +269,7 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 				break
 			}
 		}
-		if err == nil || err == errNotModified || errors.Is(err, errProtoMismatch) || ctx.Err() != nil {
+		if err == nil || err == errNotModified || errors.Is(err, errProtoMismatch) || ctx.Err() != nil || try == opt.Retries {
 			break
 		}
 		select {
@@ -295,6 +296,9 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 	out, err := outPath(opt, name)
 	if err != nil {
 		return err
+	}
+	if cerr := opt.claimOutput(out); cerr != nil {
+		return cerr
 	}
 	ctlPath := out + ".goria"
 
@@ -330,13 +334,24 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 		}
 	}
 
-	// 已完成的文件直接跳过
+	// 已完成的文件直接跳过; 指定了 checksum 时必须先校验通过才算完成,
+	// 损坏的文件重新下载, 不能静默报"已存在, 跳过"
 	if st, e := os.Stat(out); e == nil && st.Size() == dlSize && dlSize > 0 {
 		if _, e := os.Stat(ctlPath); os.IsNotExist(e) {
-			ui.Warn("%s 已存在, 跳过", name)
-			task.SetTotal(dlSize)
-			task.SetDone(dlSize)
-			return nil
+			if opt.Checksum != "" {
+				if verr := verify(out, opt.Checksum, ui); verr == nil {
+					ui.Warn("%s 已存在且校验通过, 跳过", name)
+					task.SetTotal(dlSize)
+					task.SetDone(dlSize)
+					return nil
+				}
+				ui.Warn("%s 已存在但校验失败, 重新下载", name)
+			} else {
+				ui.Warn("%s 已存在, 跳过", name)
+				task.SetTotal(dlSize)
+				task.SetDone(dlSize)
+				return nil
+			}
 		}
 	}
 
@@ -414,6 +429,11 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 		wg.Add(1)
 		go func(idx int, s *Segment) {
 			defer wg.Done()
+			release, aerr := opt.acquireConn(ctx)
+			if aerr != nil {
+				return // ctx 取消: 外层通过 ctx.Err() 感知
+			}
+			defer release()
 			task.SetConns(active.Add(1))
 			defer func() { task.SetConns(active.Add(-1)) }()
 			var err error
@@ -426,10 +446,13 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 						break
 					}
 				}
-				if err == nil || ctx.Err() != nil {
+				if err == nil || ctx.Err() != nil || try == opt.Retries {
 					break
 				}
-				time.Sleep(opt.retryDelay(try))
+				select { // 退避等待可被中断, Ctrl+C 不必等完
+				case <-time.After(opt.retryDelay(try)):
+				case <-ctx.Done():
+				}
 			}
 			if err != nil {
 				errCh <- err
@@ -450,7 +473,6 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 	if dlSize <= 0 {
 		task.SetTotal(task.done.Load())
 	}
-	os.Remove(ctlPath)
 
 	if opt.CookieJar != "" {
 		if err := dumpCookies(c, u, opt.CookieJar); err != nil {
@@ -459,9 +481,13 @@ func DownloadHTTP(ctx context.Context, u string, opt *Options, task *Task, ui *U
 	}
 	if opt.Checksum != "" {
 		if err := verify(out, opt.Checksum, ui); err != nil {
+			// 校验失败: 数据已损坏, 续传状态没有意义。删掉控制文件让下次重跑重新下载,
+			// 同时保留坏文件以便排查; 本次返回错误, 绝不静默成功。
+			os.Remove(ctlPath)
 			return err
 		}
 	}
+	os.Remove(ctlPath)
 	ui.Success("%s", out)
 	return nil
 }
@@ -489,6 +515,30 @@ func plan(dlSize int64, ranges bool, opt *Options) []*Segment {
 		out = append(out, s)
 	}
 	return out
+}
+
+// parseContentRange 解析 Content-Range 的 "bytes 起-止/总长" (总长为 * 也可),
+// 只关心起止区间是否与请求一致; 格式无法识别时 ok=false
+func parseContentRange(cr string) (start, end int64, ok bool) {
+	s := strings.TrimSpace(cr)
+	if len(s) < 5 || !strings.EqualFold(s[:5], "bytes") {
+		return 0, 0, false
+	}
+	s = strings.TrimSpace(s[5:])
+	i := strings.Index(s, "/")
+	if i < 0 {
+		return 0, 0, false
+	}
+	lo, hi, found := strings.Cut(s[:i], "-")
+	if !found {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(strings.TrimSpace(lo), 10, 64)
+	end, err2 := strconv.ParseInt(strings.TrimSpace(hi), 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 func fetchSegment(ctx context.Context, c *http.Client, u string, opt *Options, fh *os.File, s *Segment, ranges bool, task *Task, ui *UI, mu *sync.Mutex) error {
@@ -521,7 +571,27 @@ func fetchSegment(ctx context.Context, c *http.Client, u string, opt *Options, f
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("HTTP %s", resp.Status)
 	}
+	if ranges {
+		// 分片模式必须拿到与请求一致的 206 区间: 返回 200 (忽略 Range) 或区间不符
+		// 都会把整文件写到段偏移处, 直接判失败交给上层换镜像; 206 缺/错
+		// Content-Range 同样不可信。
+		if resp.StatusCode != http.StatusPartialContent {
+			return fmt.Errorf("请求区间 %d-%d 未得到 206 (实际 HTTP %s)", off, s.End, resp.Status)
+		}
+		cr := resp.Header.Get("Content-Range")
+		if cr == "" {
+			return fmt.Errorf("206 响应缺少 Content-Range (请求区间 %d-%d)", off, s.End)
+		}
+		rs, re, ok := parseContentRange(cr)
+		if !ok || rs != off || (s.End >= 0 && re != s.End) {
+			return fmt.Errorf("Content-Range %q 与请求区间 %d-%d 不符", cr, off, s.End)
+		}
+	}
 	w := task.CountingWriterAt(fh) // 写入自动计入进度
+	var body io.Reader = resp.Body
+	if s.End >= 0 { // 钳制在段内, 服务器多发也不会覆写邻段
+		body = io.LimitReader(resp.Body, s.End-off+1)
+	}
 	buf := make([]byte, 64*1024)
 	for {
 		if opt.limiter != nil {
@@ -529,7 +599,7 @@ func fetchSegment(ctx context.Context, c *http.Client, u string, opt *Options, f
 				return err
 			}
 		}
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := body.Read(buf)
 		if n > 0 {
 			if _, err := w.WriteAt(buf[:n], off-opt.rangeBase); err != nil {
 				return err

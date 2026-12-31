@@ -1,15 +1,17 @@
 // goria: 一个类 aria2 的命令行下载工具
-// 技术栈: cobra (命令) + pflag (参数) + viper (配置/环境变量) + lipgloss/termenv (终端 UI)
+// 技术栈: cobra (命令) + pflag (参数) + viper (配置/环境变量) + vbauerster/mpb (终端进度 UI)
 // 功能: HTTP/HTTPS 多连接分段下载、断点续传、并发任务、限速、代理、校验、BT 种子与磁力链接
 package main
 
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,6 +29,7 @@ type Options struct {
 	Out         string   `mapstructure:"out"`
 	Split       int      `mapstructure:"split"`
 	MaxJobs     int      `mapstructure:"max-concurrent-downloads"`
+	MaxConns    int      `mapstructure:"max-connections"` // 全局并发连接上限 (0 = 不限制)
 	MaxSpeed    string   `mapstructure:"max-speed"`
 	Headers     []string `mapstructure:"header"`
 	UserAgent   string   `mapstructure:"user-agent"`
@@ -35,11 +38,14 @@ type Options struct {
 	InputFile   string   `mapstructure:"input-file"`
 	SeedRatio   float64  `mapstructure:"seed-ratio"`
 	BTListen    int      `mapstructure:"listen-port"`
-	Checksum    string   `mapstructure:"checksum"`
-	Insecure    bool     `mapstructure:"insecure"`
-	Proxy       string   `mapstructure:"all-proxy"`
-	Quiet       bool     `mapstructure:"quiet"`
-	SaveSession string   `mapstructure:"save-session"`
+	SelectFiles string   `mapstructure:"select-files"` // BT 只下载指定文件序号, 如 0,3-5
+
+	Checksum    string `mapstructure:"checksum"`
+	Insecure    bool   `mapstructure:"insecure"`
+	Proxy       string `mapstructure:"all-proxy"`
+	Quiet       bool   `mapstructure:"quiet"`
+	SaveSession string `mapstructure:"save-session"`
+	WriteLog    string `mapstructure:"write-log"` // 任务结果 JSON 输出路径
 
 	// curl 兼容参数 (见 curl.go); 与 aria2 命名冲突的只提供长名:
 	// -d 已是 dir (curl 为 --data)、-x 已是 split (curl 为 proxy)、
@@ -91,6 +97,11 @@ type Options struct {
 	rangeBase int64    // --range 解析后的起始偏移 (文件内写入偏移基准), 0 表示普通下载
 	rangeEnd  int64    // --range 解析后的结束偏移 (含), -1 表示未用 --range
 	mirrors   []string // 同一文件的镜像 URL (Metalink 注入): probe 逐个试, 分段按段轮换并故障转移
+
+	// 以下为本次运行的共享运行时状态, 不是配置项, 也不会被序列化/持久化
+	claims  *fileClaims   // 输出文件占用表: 防止两个任务并发写同一路径
+	connSem chan struct{} // 全局连接名额 (--max-connections > 0 时创建)
+	src     string        // 任务来源地址, 作为占用表的 owner 标识
 }
 
 // retryDelay 第 try 次重试前的等待时长 (try 从 0 计)
@@ -112,25 +123,47 @@ func mergeHTTP11Flag(opt *Options, cmd *cobra.Command) {
 	}
 }
 
-// applyCurlAliases 把 curl 别名参数的值并入主参数 (别名以独立 viper 键注册,
-// 来源同样可以是命令行/环境变量/配置文件, 非空/非零时覆盖主参数)
-func applyCurlAliases(opt *Options) {
-	if v := viper.GetString("limit-rate"); v != "" {
+// envKey 返回配置键对应的环境变量名 (GORIA_ 前缀, - 换成 _)
+func envKey(key string) string {
+	return "GORIA_" + strings.ToUpper(strings.ReplaceAll(key, "-", "_"))
+}
+
+// applyCurlAliases 把 curl 别名参数的值并入主参数 (别名以独立 viper 键注册)。
+// 别名与主参数可能来自不同层级 (命令行 > 环境变量 > 配置文件 > 默认值),
+// 只有当别名的来源层级严格高于主参数时才覆盖: 配置文件里的 output-dir
+// 不会盖掉命令行显式给出的 -d; 两者都显式给出时主参数 (规范名) 优先。
+// changed 报告某参数是否在命令行显式出现, nil 表示无从判断 (如子命令未注册该 flag)。
+func applyCurlAliases(opt *Options, changed func(name string) bool) {
+	level := func(key string) int {
+		if changed != nil && changed(key) {
+			return 3 // 命令行
+		}
+		if _, ok := os.LookupEnv(envKey(key)); ok {
+			return 2 // 环境变量
+		}
+		if viper.InConfig(key) {
+			return 1 // 配置文件
+		}
+		return 0 // 默认值
+	}
+	override := func(primary, alias string) bool { return level(alias) > level(primary) }
+
+	if v := viper.GetString("limit-rate"); v != "" && override("max-speed", "limit-rate") {
 		opt.MaxSpeed = v
 	}
-	if v := viper.GetString("proxy"); v != "" {
+	if v := viper.GetString("proxy"); v != "" && override("all-proxy", "proxy") {
 		opt.Proxy = v
 	}
-	if v := viper.GetString("output-dir"); v != "" {
+	if v := viper.GetString("output-dir"); v != "" && override("dir", "output-dir") {
 		opt.Dir = v
 	}
-	if v := viper.GetInt("parallel-max"); v != 0 {
+	if v := viper.GetInt("parallel-max"); v != 0 && override("max-concurrent-downloads", "parallel-max") {
 		opt.MaxJobs = v
 	}
-	if v := viper.GetString("agent"); v != "" {
+	if v := viper.GetString("agent"); v != "" && override("user-agent", "agent") {
 		opt.UserAgent = v
 	}
-	if viper.IsSet("retry") {
+	if viper.IsSet("retry") && override("max-tries", "retry") {
 		if v := viper.GetInt("retry"); v >= 0 {
 			opt.Retries = v
 		}
@@ -164,7 +197,7 @@ func main() {
 			if !cmd.Flags().Changed("out") {
 				opt.Out = "" // -o 不从配置文件继承
 			}
-			applyCurlAliases(opt)
+			applyCurlAliases(opt, cmd.Flags().Changed)
 			mergeHTTP11Flag(opt, cmd)
 			return run(opt, args)
 		},
@@ -176,6 +209,7 @@ func main() {
 	f.StringP("out", "o", "", "输出文件名 (仅单个任务)")
 	f.IntP("split", "x", 8, "每个任务的最大连接数")
 	f.IntP("max-concurrent-downloads", "j", 5, "同时进行的任务数")
+	f.Int("max-connections", 0, "全局并发连接上限 (所有任务的请求/分片合计; 0 = 不限制, BT 不受此限)")
 	f.String("max-speed", "", "全局限速, 如 500K, 2M")
 	f.StringArrayP("header", "H", nil, "附加 HTTP 头, 可重复: -H 'Cookie: a=b'")
 	f.StringP("user-agent", "U", "goria/1.0", "User-Agent")
@@ -184,11 +218,13 @@ func main() {
 	f.StringP("input-file", "i", "", "从文件读取任务 (每行一个, # 为注释)")
 	f.Float64("seed-ratio", 0, "BT 完成后做种到该分享率 (0 不做种)")
 	f.Int("listen-port", 0, "BT 监听端口 (0 随机)")
+	f.String("select-files", "", "BT 只下载指定文件序号 (从 0 开始, 如 0,3-5,7-; 省略 = 全部)")
 	f.String("checksum", "", "完成后校验, 如 sha256=abcd...")
 	f.Bool("insecure", false, "跳过 TLS 证书校验")
 	f.String("all-proxy", "", "代理: http://host:port 或 socks5://host:port")
 	f.BoolP("quiet", "q", false, "不显示进度条, 只输出日志")
 	root.PersistentFlags().String("save-session", "", "会话文件: 保存未完成任务, 供 goria resume 恢复 (空 关闭)")
+	f.String("write-log", "", "运行结束后把各任务结果 (状态/字节数/错误) 写入该 JSON 文件")
 
 	// ---- curl 兼容参数 (语义见 curl.go; 与 aria2 冲突的短名保持原义) ----
 	f.StringP("referer", "e", "", "Referer 头")
@@ -272,7 +308,7 @@ func main() {
 			if !cmd.Flags().Changed("out") {
 				opt.Out = "" // -o 不从配置文件继承
 			}
-			applyCurlAliases(opt)
+			applyCurlAliases(opt, cmd.Flags().Changed)
 			mergeHTTP11Flag(opt, cmd)
 			path := opt.SaveSession
 			if path == "" {
@@ -351,11 +387,24 @@ func run(opt *Options, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("请提供至少一个 URL / 磁力链接 / .torrent 文件")
 	}
-	if opt.Out != "" && len(args) > 1 {
+	// 同一地址重复出现只下一次 (按规范化后的地址去重), 避免并发写同一输出文件;
+	// 去重之后再判断 -o, 使 "goria -o x URL URL" 这种重复输入也能用
+	seen := make(map[string]bool, len(args))
+	uniq := make([]string, 0, len(args))
+	for _, a := range args {
+		na := normalizeArg(a)
+		gid := gidOf(na)
+		if seen[gid] {
+			continue
+		}
+		seen[gid] = true
+		uniq = append(uniq, na)
+	}
+	if opt.Out != "" && len(uniq) > 1 {
 		return fmt.Errorf("-o 只能用于单个任务")
 	}
-	jobs := make([]job, 0, len(args))
-	for _, a := range args {
+	jobs := make([]job, 0, len(uniq))
+	for _, a := range uniq {
 		jobs = append(jobs, job{src: a, opt: opt})
 	}
 	return runJobs(opt, jobs)
@@ -385,9 +434,16 @@ func runJobs(opt *Options, jobs []job) error {
 	} else if bps > 0 {
 		opt.limiter = rate.NewLimiter(rate.Limit(bps), 256*1024)
 	}
+	var connSem chan struct{}
+	if opt.MaxConns > 0 {
+		connSem = make(chan struct{}, opt.MaxConns)
+	}
+	claims := newFileClaims()
 	for _, j := range jobs {
 		j.opt.limiter = opt.limiter
 		j.opt.minSplitB = opt.minSplitB
+		j.opt.claims = claims
+		j.opt.connSem = connSem
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -423,6 +479,8 @@ func runJobs(opt *Options, jobs []job) error {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var failed []string
+	startedAt := time.Now()
+	results := make([]taskResult, len(jobs))
 
 	var bt *BTClient
 	var btErr error
@@ -432,9 +490,11 @@ func runJobs(opt *Options, jobs []job) error {
 		return bt, btErr
 	}
 
-	for _, j := range jobs {
+	for jobIdx, j := range jobs {
 		a := normalizeArg(j.src)
-		jopt := j.opt
+		jo := *j.opt // 每任务一份选项副本: src 等任务级状态不串到其它任务
+		jo.src = a
+		jopt := &jo
 		low := strings.ToLower(a)
 		isBT := strings.HasPrefix(low, "magnet:") || (strings.HasSuffix(low, ".torrent") && !strings.Contains(low, "://"))
 		isFTP := strings.HasPrefix(low, "ftp://") || strings.HasPrefix(low, "ftps://")
@@ -463,6 +523,9 @@ func runJobs(opt *Options, jobs []job) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				results[jobIdx] = snapshotResult(task, a, strings.TrimSpace(kind), ctx.Err())
+			}()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -536,6 +599,26 @@ func runJobs(opt *Options, jobs []job) error {
 	}
 
 	ui.Summary()
+	rep := &runReport{
+		Version:     version,
+		StartedAt:   startedAt,
+		FinishedAt:  time.Now(),
+		Interrupted: ctx.Err() != nil,
+		Total:       len(jobs),
+		Succeeded:   len(jobs) - len(failed),
+		Failed:      len(failed),
+		Results:     results,
+	}
+	if opt.WriteLog != "" {
+		if err := writeRunReport(opt.WriteLog, rep); err != nil {
+			pterm.Error.Printfln("写入结果日志 %s 失败: %v", opt.WriteLog, err)
+			if len(failed) > 0 {
+				return fmt.Errorf("%d 个任务失败; 写入结果日志失败: %v", len(failed), err)
+			}
+			return fmt.Errorf("写入结果日志 %s 失败: %w", opt.WriteLog, err)
+		}
+		pterm.Info.Printfln("结果已写入 %s", opt.WriteLog)
+	}
 	if len(failed) == 0 {
 		pterm.Success.Printfln("全部完成 %d/%d", len(jobs), len(jobs))
 	} else {
@@ -550,6 +633,83 @@ func runJobs(opt *Options, jobs []job) error {
 	}
 	if len(failed) > 0 {
 		return fmt.Errorf("%d 个任务失败", len(failed))
+	}
+	return nil
+}
+
+// taskResult 是写入 --write-log 的单个任务结果
+type taskResult struct {
+	GID   string `json:"gid"`
+	URI   string `json:"uri"`
+	Kind  string `json:"kind"`
+	Name  string `json:"name"`
+	State string `json:"state"` // done | failed | interrupted | waiting
+	Bytes int64  `json:"bytes"`
+	Total int64  `json:"total"`
+	Error string `json:"error,omitempty"`
+}
+
+// runReport 是 --write-log 输出的完整运行报告
+type runReport struct {
+	Version     string       `json:"version"`
+	StartedAt   time.Time    `json:"startedAt"`
+	FinishedAt  time.Time    `json:"finishedAt"`
+	Interrupted bool         `json:"interrupted,omitempty"`
+	Total       int          `json:"total"`
+	Succeeded   int          `json:"succeeded"`
+	Failed      int          `json:"failed"`
+	Results     []taskResult `json:"results"`
+}
+
+// snapshotResult 在任务结束后抓取一份与 UI 无关的结果快照
+func snapshotResult(task *Task, src, kind string, ctxErr error) taskResult {
+	r := taskResult{
+		GID:   gidOf(src),
+		URI:   src,
+		Kind:  kind,
+		Name:  task.Name,
+		Bytes: task.done.Load(),
+		Total: task.total.Load(),
+	}
+	switch TaskState(task.state.Load()) {
+	case StateDone:
+		r.State = "done"
+	case StateFailed:
+		if e, _ := task.err.Load().(string); e != "" {
+			r.Error = e
+		}
+		if ctxErr != nil {
+			r.State = "interrupted"
+		} else {
+			r.State = "failed"
+		}
+	case StateWaiting:
+		r.State = "waiting"
+	default:
+		r.State = "active"
+	}
+	return r
+}
+
+// writeRunReport 以临时文件 + rename 方式原子写入报告, 自动创建父目录
+func writeRunReport(path string, rep *runReport) error {
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	return nil
 }
@@ -687,4 +847,57 @@ func max64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// fileClaims 记录本次运行中各任务占用的输出文件 (规范化绝对路径),
+// 防止两个不同来源的任务并发写同一路径互相覆盖; 同一来源重复登记视为成功
+// (同一任务内多文件/重试/跳过判断都会再次经过 claim)。
+type fileClaims struct {
+	mu   sync.Mutex
+	used map[string]string // 绝对路径 -> 来源地址
+}
+
+func newFileClaims() *fileClaims { return &fileClaims{used: map[string]string{}} }
+
+func (c *fileClaims) claim(path, src string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	key := filepath.Clean(abs)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key) // NTFS 默认大小写不敏感
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if owner, ok := c.used[key]; ok && owner != src {
+		return fmt.Errorf("输出文件 %s 已被任务 %s 占用, 请用 -o 或分次下载避免并发写同一文件",
+			filepath.Base(abs), displayName(owner))
+	}
+	c.used[key] = src
+	return nil
+}
+
+// claimOutput 在本次运行共享占用表里登记 out 属于当前任务;
+// 没有共享表时为空操作 (如单测直接调用协议函数)
+func (o *Options) claimOutput(out string) error {
+	if o.claims == nil {
+		return nil
+	}
+	return o.claims.claim(out, o.src)
+}
+
+// acquireConn 占用一个全局连接名额 (--max-connections, 0 表示不限制);
+// 返回的 release 必须在连接结束后调用。等待名额期间响应 ctx 取消。
+func (o *Options) acquireConn(ctx context.Context) (func(), error) {
+	noop := func() {}
+	if o.connSem == nil {
+		return noop, nil
+	}
+	select {
+	case o.connSem <- struct{}{}:
+		return func() { <-o.connSem }, nil
+	case <-ctx.Done():
+		return noop, ctx.Err()
+	}
 }

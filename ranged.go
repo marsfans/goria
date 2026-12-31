@@ -72,14 +72,28 @@ func runSegmentedDownload(ctx context.Context, rawurl, name string, size int64, 
 	if err != nil {
 		return err
 	}
+	if cerr := opt.claimOutput(out); cerr != nil {
+		return cerr
+	}
 	ctlPath := out + ".goria"
 
+	// 已完成的文件直接跳过; 指定了 checksum 时必须先校验通过才算完成
 	if st, e := os.Stat(out); e == nil && size > 0 && st.Size() == size {
 		if _, e := os.Stat(ctlPath); os.IsNotExist(e) {
-			ui.Warn("%s 已存在, 跳过", name)
-			task.SetTotal(size)
-			task.SetDone(size)
-			return nil
+			if opt.Checksum != "" {
+				if verr := verify(out, opt.Checksum, ui); verr == nil {
+					ui.Warn("%s 已存在且校验通过, 跳过", name)
+					task.SetTotal(size)
+					task.SetDone(size)
+					return nil
+				}
+				ui.Warn("%s 已存在但校验失败, 重新下载", name)
+			} else {
+				ui.Warn("%s 已存在, 跳过", name)
+				task.SetTotal(size)
+				task.SetDone(size)
+				return nil
+			}
 		}
 	}
 
@@ -141,6 +155,11 @@ func runSegmentedDownload(ctx context.Context, rawurl, name string, size int64, 
 		wg.Add(1)
 		go func(s *Segment) {
 			defer wg.Done()
+			release, aerr := opt.acquireConn(ctx)
+			if aerr != nil {
+				return // ctx 取消: 外层通过 ctx.Err() 感知
+			}
+			defer release()
 			task.SetConns(active.Add(1))
 			defer func() { task.SetConns(active.Add(-1)) }()
 			var err error
@@ -148,7 +167,13 @@ func runSegmentedDownload(ctx context.Context, rawurl, name string, size int64, 
 				if err = fetch(ctx, fh, s, &mu); err == nil || ctx.Err() != nil {
 					break
 				}
-				time.Sleep(opt.retryDelay(try))
+				if try == opt.Retries {
+					break
+				}
+				select { // 退避等待可被中断
+				case <-time.After(opt.retryDelay(try)):
+				case <-ctx.Done():
+				}
 			}
 			if err != nil {
 				errCh <- err
@@ -169,13 +194,14 @@ func runSegmentedDownload(ctx context.Context, rawurl, name string, size int64, 
 	if size <= 0 {
 		task.SetTotal(task.done.Load())
 	}
-	os.Remove(ctlPath)
-
 	if opt.Checksum != "" {
 		if err := verify(out, opt.Checksum, ui); err != nil {
+			// 校验失败: 删控制文件, 下次重跑重新下载; 本次返回错误, 不静默成功
+			os.Remove(ctlPath)
 			return err
 		}
 	}
+	os.Remove(ctlPath)
 	ui.Success("%s", out)
 	return nil
 }

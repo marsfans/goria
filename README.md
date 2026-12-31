@@ -1,8 +1,8 @@
 # goria — 类 aria2 下载工具 (Go)
 
-库: cobra + pflag (CLI) / viper (配置 + 环境变量) / lipgloss + termenv (多任务进度条) / pterm (日志、汇总表) / anacrolix/torrent (BT) / x/time/rate (限速)
+库: cobra + pflag (CLI) / viper (配置 + 环境变量) / vbauerster/mpb (多任务进度条) / pterm (日志、汇总表) / anacrolix/torrent (BT) / x/time/rate (限速)
 
-功能: HTTP/HTTPS 多连接分段下载、断点续传 (.goria 控制文件)、并发任务、全局限速、代理、自定义 Header、失败重试、sha256/sha1/md5 校验、BT 种子与磁力链接、做种、会话持久化 (goria resume)、curl 兼容参数 (见下节)。
+功能: HTTP/HTTPS 多连接分段下载、断点续传 (.goria 控制文件)、并发任务、全局限速、全局并发连接上限 (--max-connections)、代理、自定义 Header、失败重试、sha256/sha1/md5 校验、BT 种子与磁力链接 (含选择性下载 --select-files)、做种、会话持久化 (goria resume)、运行结果 JSON 报告 (--write-log)、curl 兼容参数 (见下节)。
 
 协议: HTTP/HTTPS (含 HTTP/2、HTTP/3)、FTP/FTPS、SFTP、BitTorrent/磁力链接、HLS (m3u8)、Metalink (.metalink/.meta4)。FTP/SFTP 同样支持分片下载与 .goria 断点续传、限速与校验:
 
@@ -14,10 +14,13 @@
 ```
 goria -x 16 https://example.com/big.iso
 goria -d ./dl -j 3 -i urls.txt
+goria --max-connections 32 -x 16 -j 8 -i urls.txt   # 所有任务合计最多 32 条连接
 goria --max-speed 2M -o a.zip https://example.com/a.zip
 goria --checksum sha256=... https://example.com/a.iso
 goria "magnet:?xt=urn:btih:..."
 goria ./ubuntu.torrent --seed-ratio 1.0
+goria ./pack.torrent --select-files 0,3-5        # BT 只下载指定序号的文件 (从 0 开始, 3-5 为闭区间)
+goria --write-log ./result.json -i urls.txt      # 把每个任务的状态/字节数/错误写入 JSON
 goria --save-session ./session.json -i urls.txt   # 保存未完成任务到会话文件
 goria resume                                       # 恢复未完成任务
 goria config            # 查看生效配置
@@ -61,6 +64,37 @@ goria -I https://example.com/big.iso
 goria --data-urlencode "q=a b&c" -o r.txt https://example.com/search
 ```
 Ctrl+C 中断后重新运行相同命令即可续传; 开启会话持久化后可直接 `goria resume`。
+
+## 下载行为约定
+
+- **文件名安全收口**: `-o`、远程文件名、`Content-Disposition` 与 Metalink 子文件名都会经 `safeRel` 清洗后限制在保存目录内 — 去掉盘符、前导 `/` 与 `..` 组件，`/` 和 `\` 都视为路径分隔符；清洗后为空则直接报错，不会写出保存目录之外。
+- **分片区间校验**: 分段下载要求服务器返回 `206` 且 `Content-Range` 与请求区间逐字节一致；镜像忽略 `Range` 返回 `200` 时会立即失败并切换下一个镜像，不再把整文件写到某个分片偏移处。响应体按段长截断读取，服务器多发也不会覆写相邻分片。
+- **校验与重跑**: `--checksum` 校验失败会删除控制文件并报错；重跑时若已存在同大小文件但校验不通过，会强制重新下载修复，而不是跳过并报成功。HLS 校验失败会同时清理分片目录与清单，避免复用坏产物。
+- **任务去重与输出冲突**: 同一批任务中规范化后相同的地址只下一次（`goria -o x URL URL` 可正常使用）；两个不同来源落到同一输出路径时，后到的任务立即失败并提示文件已被占用，不会并发写坏同一文件。
+- **参数优先级**: 命令行 > 环境变量 `GORIA_*` > 配置文件 > 默认值。curl 别名（`--output-dir`、`-A/--agent`、`--proxy`、`--limit-rate`、`--parallel-max`、`--retry`）仅当来源层级严格高于主参数时才覆盖；同层时主参数优先（例如 `-d` 胜过配置里的 `output-dir`，同时给出 `-d x --output-dir y` 取 `x`）。
+- **全局连接上限**: `--max-connections N`（也可配置或 `GORIA_MAX_CONNECTIONS`，0 不限制）限制所有任务请求与分片连接的总数；等待名额期间可被 Ctrl+C 取消。BT 连接的 torrent 协议不走该上限。
+- **可取消的重试等待**: 探测、分片、HEAD 与单连接请求的重试退避都监听 `ctx.Done()`，Ctrl+C 后无需等待剩余退避时间即可退出。
+
+## BitTorrent 选择性下载
+
+`--select-files` 只下载种子中指定序号的文件，序号从 0 开始，支持逗号分隔与闭区间，`7-` 表示从 7 到最后一个文件:
+
+```
+goria ./pack.torrent --select-files 0,3-5
+goria ./pack.torrent --select-files 7-
+```
+
+- 未选中的文件优先级被置为 `none`，不会请求其分片；进度总量与 `--seed-ratio` 的分享率均按选中文件字节数计算。
+- 越界、倒序区间、空项或非数字序号会在启动校验或元数据就绪后明确报错。
+- 该选项仅对 BT 任务生效；磁力链接需拿到元数据后才能校验序号范围。
+
+## 结果报告
+
+`--write-log PATH` (也可配置文件 `write-log` 或环境变量 `GORIA_WRITE_LOG`) 在全部任务结束后写出一份 JSON 报告, 便于脚本判断成败:
+
+- 顶层: `version`、`startedAt`、`finishedAt`、`total`、`succeeded`、`failed`、`interrupted`, 以及 `results` 数组
+- 每个任务: `gid`、`uri`、`kind`、`name`、`state` (`done` / `failed` / `interrupted`)、`bytes`、`total`、`error`
+- 父目录不存在时自动创建; 先写 `.tmp` 再 rename, 不会留下半截 JSON。被 Ctrl+C 中断时同样写出, 未完成任务标记为 `interrupted`
 
 ## 会话持久化
 

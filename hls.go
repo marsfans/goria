@@ -331,6 +331,9 @@ func DownloadHLS(ctx context.Context, src string, opt *Options, task *Task, ui *
 	if err != nil {
 		return err
 	}
+	if cerr := opt.claimOutput(out); cerr != nil {
+		return cerr
+	}
 	partsDir := out + ".hls-parts"
 	manifestPath := out + ".hls.json"
 	if err := os.MkdirAll(partsDir, 0o755); err != nil {
@@ -415,6 +418,11 @@ func DownloadHLS(ctx context.Context, src string, opt *Options, task *Task, ui *
 			case <-dctx.Done():
 				return
 			}
+			release, aerr := opt.acquireConn(dctx)
+			if aerr != nil {
+				return
+			}
+			defer release()
 			task.SetConns(active.Add(1))
 			defer func() { task.SetConns(active.Add(-1)) }()
 			seg := &man.Segs[i]
@@ -495,14 +503,17 @@ func DownloadHLS(ctx context.Context, src string, opt *Options, task *Task, ui *
 		}
 	}
 	fh.Close()
-	os.RemoveAll(partsDir)
-	os.Remove(manifestPath)
 	task.SetTotal(task.done.Load())
 	if opt.Checksum != "" {
 		if err := verify(out, opt.Checksum, ui); err != nil {
+			// 校验失败: 丢弃分片与清单, 下次重跑重新拉取; 本次返回错误, 不静默成功
+			os.RemoveAll(partsDir)
+			os.Remove(manifestPath)
 			return err
 		}
 	}
+	os.RemoveAll(partsDir)
+	os.Remove(manifestPath)
 	ui.Success("%s (%d 个分片)", out, len(segs))
 	return nil
 }

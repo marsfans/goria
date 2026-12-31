@@ -75,6 +75,14 @@ func validateOptions(opt *Options) error {
 	if opt.HTTP3Only && opt.Proxy != "" {
 		return fmt.Errorf("--http3-only 不能与代理同用 (QUIC 不走 HTTP 代理)")
 	}
+	if opt.MaxConns < 0 {
+		return fmt.Errorf("--max-connections 不能为负")
+	}
+	if opt.SelectFiles != "" {
+		if _, err := parseFileSelection(opt.SelectFiles, -1); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -437,8 +445,35 @@ func buildFormBody(specs []string) ([]byte, string, error) {
 	return buf.Bytes(), mw.FormDataContentType(), nil
 }
 
+// safeRel 把远端/用户提供的文件名收敛为保存目录内的干净相对路径:
+// 去掉卷标与前导分隔符, 丢弃 . 与 .. 组件; / 与 \ 一律视为分隔符
+// (Windows 产物也要防御 ..\..\ 逃逸, 也避免 %5C 解码出的反斜杠绕路)。
+// 返回空串表示名字里没有可用组件。
+func safeRel(name string) string {
+	n := filepath.Clean(filepath.FromSlash(name))
+	if v := filepath.VolumeName(n); v != "" {
+		n = strings.TrimPrefix(n, v)
+	}
+	var parts []string
+	for _, p := range strings.FieldsFunc(n, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if p == "." || p == ".." {
+			continue
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return filepath.Join(parts...)
+}
+
+// outPath 是所有协议写文件的唯一出口: 先把文件名收敛到保存目录内, 再拼路径。
 func outPath(opt *Options, name string) (string, error) {
-	out := filepath.Join(opt.Dir, name)
+	rel := safeRel(name)
+	if rel == "" {
+		return "", fmt.Errorf("无效的输出文件名 %q", name)
+	}
+	out := filepath.Join(opt.Dir, rel)
 	if opt.CreateDirs {
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 			return "", err
@@ -458,6 +493,11 @@ func hasContentTypeHeader(opt *Options) bool {
 
 // doHead 实现 curl -I: 只发 HEAD, 输出响应头 (到 --dump-header 文件, 或 stdout)
 func doHead(ctx context.Context, c *http.Client, u string, opt *Options, task *Task, ui *UI) error {
+	release, aerr := opt.acquireConn(ctx)
+	if aerr != nil {
+		return aerr
+	}
+	defer release()
 	var resp *http.Response
 	var err error
 	for try := 0; try <= opt.Retries; try++ {
@@ -468,7 +508,7 @@ func doHead(ctx context.Context, c *http.Client, u string, opt *Options, task *T
 		}
 		verboseLog(ui, opt, "> HEAD %s", u)
 		resp, err = c.Do(req)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || try == opt.Retries {
 			break
 		}
 		select {
@@ -512,6 +552,11 @@ func doCustomRequest(ctx context.Context, c *http.Client, u string, opt *Options
 	if err != nil {
 		return err
 	}
+	release, aerr := opt.acquireConn(ctx)
+	if aerr != nil {
+		return aerr
+	}
+	defer release()
 	method := strings.ToUpper(strings.TrimSpace(opt.Method))
 	if method == "" {
 		if body != nil {
@@ -531,6 +576,9 @@ func doCustomRequest(ctx context.Context, c *http.Client, u string, opt *Options
 	out, err := outPath(opt, name)
 	if err != nil {
 		return err
+	}
+	if cerr := opt.claimOutput(out); cerr != nil {
+		return cerr
 	}
 
 	var resp *http.Response
@@ -571,7 +619,7 @@ func doCustomRequest(ctx context.Context, c *http.Client, u string, opt *Options
 		verboseLog(ui, opt, "> %s %s", method, u)
 		verboseHeaders(ui, opt, ">", req.Header)
 		resp, err = c.Do(req)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || try == opt.Retries {
 			break
 		}
 		select {

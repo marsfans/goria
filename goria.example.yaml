@@ -3,6 +3,7 @@
 dir: ./downloads
 split: 16                      # 每个任务连接数
 max-concurrent-downloads: 3    # 同时任务数
+# max-connections: 32         # 全局并发连接上限 (所有任务的请求/分片合计; 0 = 不限制, BT 不受此限)
 max-speed: 0                   # 全局限速, 如 5M
 max-tries: 5
 min-split-size: 1M
@@ -26,4 +27,6 @@ user-agent: goria/1.0
 # http3-only: false
 seed-ratio: 0                  # BT 做种分享率
 listen-port: 0
+# select-files: "0,3-5"        # BT 只下载指定文件序号 (从 0 开始; "7-" 到最后一个文件)
+# write-log: ./result.json     # 全部任务结束后写出的 JSON 结果报告
 # save-session: ~/.config/goria/session.json   # 会话文件: 保存未完成任务, 用 goria resume 恢复 (空 关闭)
