@@ -2,7 +2,7 @@
 
 库: cobra + pflag (CLI) / viper (配置 + 环境变量) / vbauerster/mpb (多任务进度条) / pterm (日志、汇总表) / anacrolix/torrent (BT) / x/time/rate (限速)
 
-功能: HTTP/HTTPS 多连接分段下载、断点续传 (.goria 控制文件)、并发任务、全局限速、全局并发连接上限 (--max-connections)、代理、自定义 Header、失败重试、sha256/sha1/md5 校验、BT 种子与磁力链接 (含选择性下载 --select-files)、做种、会话持久化 (goria resume)、运行结果 JSON 报告 (--write-log)、curl 兼容参数 (见下节)。
+功能: HTTP/HTTPS 多连接分段下载、断点续传 (.goria 控制文件)、并发任务、全局限速、全局并发连接上限 (--max-connections)、代理、自定义 Header、失败重试、sha256/sha1/md5 校验、BT 种子与磁力链接 (含选择性下载 --select-files)、做种、会话持久化 (goria resume)、运行结果 JSON 报告 (--write-log)、curl 兼容参数与原始 TCP 请求 (goria raw, 见下文)。
 
 协议: HTTP/HTTPS (含 HTTP/2、HTTP/3)、FTP/FTPS、SFTP、BitTorrent/磁力链接、HLS (m3u8)、Metalink (.metalink/.meta4)。FTP/SFTP 同样支持分片下载与 .goria 断点续传、限速与校验:
 
@@ -64,6 +64,29 @@ goria -I https://example.com/big.iso
 goria --data-urlencode "q=a b&c" -o r.txt https://example.com/search
 ```
 Ctrl+C 中断后重新运行相同命令即可续传; 开启会话持久化后可直接 `goria resume`。
+
+## 原始 TCP 请求 (goria raw)
+
+turl 风格的裸 TCP 工具：绕过 `net/http` 直接连接 `host:port` 收发原始字节，用于调试手写/畸形 HTTP 报文、查看原始响应或访问非 HTTP 协议。与下载引擎完全独立，不读配置文件与 `GORIA_*`，不分片、不显示进度条、不写 `.goria`、不进会话。
+
+```
+goria raw 127.0.0.1:80 --content "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+goria raw 127.0.0.1:8080/hello --http GET
+goria raw 127.0.0.1:8080/hello --http POST --content "a=1"
+goria raw example.com:80 --content-file ./req.txt --timeout 3 -o resp.bin
+goria raw 127.0.0.1:80 --http GET --hide-http-headers
+```
+
+- 目标地址：`host:port` 或 `[::1]:port`，也可带 `http://` 前缀与路径/查询串（`http://127.0.0.1:8080/a?b=1`）；前缀只用于拆出路径，裸 TCP 不做 TLS。
+- 请求内容：
+  - `-c/--content STRING`：解码 `\r` `\n` `\t` `\\` `\"` `\'` 转义（单遍解码，`\\n` 不会误变换行），未知转义原样保留；
+  - `--content-file PATH`：按原始字节发送，不做转义；同时给出时 `--content` 优先；
+  - 都未给出时从标准输入读取；若标准输入是终端，`--http` 模式按空请求体发送，raw 模式报错提示，不会像 turl 那样卡在等待输入。
+- `--http METHOD`：自动拼装 `METHOD <path> HTTP/1.1`、`Host`、`User-Agent: goria/<version>`、`Accept: */*`、`Connection: close`、`Content-Length` 头，请求内容作为请求体；方法默认校验 `GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS/CONNECT/TRACE`，其它方法需加 `--force`。
+- `--hide-http-headers`：去掉响应头只输出响应体（支持 `\r\n\r\n` 与 `\n\n` 分隔），解析不到头部结束标记时报错。
+- 输出：默认把响应按原始字节写到标准输出（二进制安全，不追加换行）；`-o/--output PATH` 写文件，文件已存在时需 `--force` 才覆盖（与 turl 的交互式 O/A/C 提示不同，便于脚本使用）。
+- 超时：`-t/--timeout` 默认 5 秒（支持小数，作用于连接、写入与每次读取）；设为 0 需加 `--force` 才允许无限等待。读取超时但已收到部分数据时保留已读字节并在 stderr 警告；连接失败/超时返回非零退出码。
+- `--debug`：把解析后的地址、路径与请求内容打印到标准错误，不污染标准输出里的响应。
 
 ## 下载行为约定
 

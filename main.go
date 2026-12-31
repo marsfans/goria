@@ -332,6 +332,7 @@ func main() {
 			return runJobs(opt, jobs)
 		},
 	})
+	root.AddCommand(newRawCommand())
 	// 让子命令也能读取根命令的 flag 默认值
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		if err := initConfig(root.Flags()); err != nil {
